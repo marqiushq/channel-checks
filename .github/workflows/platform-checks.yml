@@ -1,0 +1,48 @@
+# Platform checks: runs a check bundle kept as an asset of a private release on GitHub's free
+# runners (Windows, macOS on Apple silicon and Intel, Linux on arm64 and x86-64). The bundle holds its own
+# scripts; this workflow names nothing of what it checks. The log shows each script's summary
+# line only; the full report goes up as an artifact encrypted to the bundle's own certificate.
+name: Platform checks
+on:
+  workflow_dispatch:
+    inputs:
+      tag: { description: "the private release whose bundle to run", required: true }
+permissions: {}
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, script: run-windows.ps1 }
+          - { os: macos-15, script: run-macos.sh }
+          - { os: macos-15-intel, script: run-macos.sh }
+          - { os: ubuntu-24.04-arm, script: run-linux.sh }
+          - { os: ubuntu-24.04, script: run-linux.sh }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Bundle
+        shell: bash
+        env: { GH_TOKEN: "${{ secrets.CHECKS_TOKEN }}", TAG: "${{ inputs.tag }}" }
+        run: |
+          gh release download "$TAG" -R marqiushq/windows -p "bundle-$RUNNER_OS.tgz" -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP" && mkdir -p b && tar -xzf "bundle-$RUNNER_OS.tgz" -C b
+      - name: Check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:RUNNER_TEMP\b\${{ matrix.script }}"'
+      - name: Check (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash "$RUNNER_TEMP/b/${{ matrix.script }}"
+      - name: Report, encrypted
+        if: always()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/b" && tar -czf report.tgz out
+          openssl=openssl; [ -x "/c/Program Files/Git/usr/bin/openssl.exe" ] && openssl="/c/Program Files/Git/usr/bin/openssl.exe"
+          "$openssl" smime -encrypt -binary -aes256 -outform DER -in report.tgz -out report.p7m report.crt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "report-${{ matrix.os }}", path: "${{ runner.temp }}/b/report.p7m", retention-days: 1 }
