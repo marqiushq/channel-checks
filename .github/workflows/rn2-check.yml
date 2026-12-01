@@ -1,0 +1,110 @@
+# raspberry-noaa-v2 (github.com/jekhokie/raspberry-noaa-v2, issue 1108) on Debian 13 for ARM64, the base
+# of 64-bit Raspberry Pi OS, with marqius-wkhtmltopdf from packages.marqius.com:
+#   - its installer's apt task, run by Ansible as its installer runs it, naming the package wkhtmltopdf;
+#   - its wkhtmltoimage calls as its scripts make them (/usr/bin/wkhtmltoimage): the annotation from
+#     its own template and logo, with and without --transparent, and the pass list from its web panel
+#     over http and over https with a self-signed certificate (its TLS panel);
+#   - the same certificate from the machine's network address, refused unless asked.
+# Started by hand; nothing is published.
+name: RN2 check
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "the marqius-wkhtmltopdf version expected (empty: whatever the repository serves)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  rn2:
+    runs-on: ubuntu-24.04-arm
+    container: debian:13
+    timeout-minutes: 20
+    steps:
+      - name: Debian 13's tools, nginx for the web panel, Ansible for the installer's apt task
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates curl nginx openssl ansible-core python3-apt imagemagick
+      - name: The installer's apt task as RN2's Ansible runs it, after adding packages.marqius.com
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          curl -fsSLo /etc/apt/sources.list.d/marqius.sources https://packages.marqius.com/apt/marqius.sources
+          cat > /tmp/deps.yml <<'EOF'
+          - hosts: localhost
+            connection: local
+            gather_facts: false
+            tasks:
+              - name: as raspberry-noaa-v2's ansible/roles/common/tasks/dependencies.yml names it
+                apt:
+                  update_cache: yes
+                  state: present
+                  name:
+                    - jq
+                    - wkhtmltopdf
+          EOF
+          ansible-playbook /tmp/deps.yml
+          dpkg -l | grep -E 'marqius|wkhtmltopdf'
+          /usr/bin/wkhtmltoimage --version
+          if [ -n "$VERSION" ]; then
+            /usr/bin/wkhtmltoimage --version | grep -q "marqius-wkhtmltopdf $VERSION)" || { echo "::error::/usr/bin/wkhtmltoimage is not marqius-wkhtmltopdf $VERSION"; exit 1; }
+          fi
+      - name: RN2's web panel, http on 8080 and https on 8443 with a self-signed certificate
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=raspberrypi.local" \
+            -keyout /etc/ssl/private/panel.key -out /etc/ssl/certs/panel.crt 2> /dev/null
+          mkdir -p /srv/panel
+          printf '%s\n' '<!doctype html><html><head><meta charset="utf-8"><title>Pass list</title>' \
+            '<style>body{font-family:sans-serif} table{border-collapse:collapse} td,th{border:1px solid #999;padding:4px 8px}</style></head>' \
+            '<body><h2>Upcoming passes</h2><table><tr><th>Satellite</th><th>Start</th><th>Max elevation</th></tr>' \
+            '<tr><td>METEOR-M2 3</td><td>21:04</td><td>67&deg;</td></tr><tr><td>METEOR-M2 4</td><td>22:41</td><td>34&deg;</td></tr></table></body></html>' \
+            > /srv/panel/index.html
+          printf '%s\n' 'server { listen 8080; root /srv/panel; }' \
+            'server { listen 8443 ssl; ssl_certificate /etc/ssl/certs/panel.crt; ssl_certificate_key /etc/ssl/private/panel.key; root /srv/panel; }' \
+            > /etc/nginx/sites-enabled/default
+          nginx
+      - name: RN2's wkhtmltoimage calls, as its scripts make them
+        run: |
+          mkdir -p /tmp/annotation /out
+          base=https://raw.githubusercontent.com/jekhokie/raspberry-noaa-v2/master
+          curl -fsSL "$base/ansible/roles/common/files/annotation.html.j2_file" -o /tmp/annotation.html.j2
+          curl -fsSL "$base/config/annotation/raspberry-noaa-v2-logo.png" -o /tmp/annotation/raspberry-noaa-v2-logo.png
+          sed -e "s|{{ sat_name }}|METEOR-M2 3|g" -e "s|{{ capture_start }}|2026-12-01 21:04:12 UTC|g" -e "s|{{ enhancement }}|MCIR|g" \
+              -e "s|{{ sat_max_elevation }}|67|g" -e "s|{{ sun_elevation }}|-12|g" -e "s|{{ pass_direction }}|Northbound|g" \
+              -e "s|{{ pass_side_long }}|West|g" -e "s|{{ gain }}|Gain: 33.8|g" -e "s|{{ ground_station_location }}|Ground station|g" \
+              -e "s|{{ receiver_type }}|RTL-SDR|g" -e "s|{{ antenna_information }}|V-dipole|g" -e "s|{{ web_server_name }}|raspberrypi.local|g" \
+              -e "s|{{ my_var }}||g" /tmp/annotation.html.j2 > /tmp/annotation/index.html
+          ip=$(hostname -I | awk '{print $1}')
+          failed=0
+          {
+            echo "| Call | Result | Size | What it said |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          call() { # name, whether it must work (yes/no), then the command
+            name=$1; want=$2; shift 2
+            if "$@" > "/out/$name.log" 2>&1; then got=yes; else got=no; fi
+            out=$(ls /out/$name.* 2>/dev/null | grep -v '\.log$' | head -1 || true)
+            size=$([ -n "$out" ] && identify -format '%wx%h' "$out" 2>/dev/null || echo "-")
+            said=$(grep -m1 -E 'Warning: SSL|SslHandshake|Exit with code' "/out/$name.log" | tr '|' '/' || true)
+            echo "| $name | $([ $got = yes ] && echo made || echo 'not made') | $size | $said |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$got" = "$want" ] || { echo "::error::$name: made=$got, expected $want"; cat "/out/$name.log"; failed=1; }
+          }
+          call annotation yes /usr/bin/wkhtmltoimage --enable-local-file-access --format png --quality 100 "file:///tmp/annotation/index.html" /out/annotation.png
+          call annotation-transparent yes /usr/bin/wkhtmltoimage --enable-local-file-access --format png --quality 100 --transparent "file:///tmp/annotation/index.html" /out/annotation-transparent.png
+          call pass-list-http yes /usr/bin/wkhtmltoimage --format jpg --quality 100 http://localhost:8080 /out/pass-list-http.jpg
+          call pass-list-https yes /usr/bin/wkhtmltoimage --format jpg --quality 100 https://localhost:8443 /out/pass-list-https.jpg
+          grep -q 'Warning: SSL error ignored' /out/pass-list-https.log || { echo "::error::no 'SSL error ignored' warning"; failed=1; }
+          call network-address no /usr/bin/wkhtmltoimage --format jpg --quality 100 "https://$ip:8443" /out/network-address.jpg
+          call network-address-option yes /usr/bin/wkhtmltoimage --marqius-ignore-ssl-errors --format jpg --quality 100 "https://$ip:8443" /out/network-address-option.jpg
+          call network-address-variable yes env MARQIUS_IGNORE_SSL_ERRORS=1 /usr/bin/wkhtmltoimage --format jpg --quality 100 "https://$ip:8443" /out/network-address-variable.jpg
+          exit $failed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rn2-check
+          path: /out
