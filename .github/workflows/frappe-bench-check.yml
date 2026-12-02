@@ -1,0 +1,58 @@
+# frappe/bench issue 1745: wkhtmltopdf on Ubuntu 24.04 and Debian 13, where bench's own role finds no
+# wkhtmltox to download. From packages.marqius.com, added as its README prints it:
+#   - Ubuntu 24.04, whose own wkhtmltopdf is the unpatched one: marqius-wkhtmltopdf-names, by name;
+#   - Debian 13, which has no wkhtmltopdf: "apt install wkhtmltopdf", as bench's apt users would type it.
+# Then /usr/bin/wkhtmltopdf, where Frappe finds it, must answer "(with patched qt)" and make a PDF with
+# an HTML header and footer, as a Frappe print format asks for. Started by hand; nothing is published.
+name: frappe-bench check
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "the marqius-wkhtmltopdf version expected (empty: whatever the repository serves)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:24.04", install: "marqius-wkhtmltopdf-names", runner: ubuntu-24.04, arch: x86-64 }
+          - { image: "ubuntu:24.04", install: "marqius-wkhtmltopdf-names", runner: ubuntu-24.04-arm, arch: arm64 }
+          - { image: "debian:13", install: "wkhtmltopdf", runner: ubuntu-24.04, arch: x86-64 }
+          - { image: "debian:13", install: "wkhtmltopdf", runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - name: packages.marqius.com, then apt install ${{ matrix.install }}
+        env:
+          VERSION: ${{ inputs.version }}
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl
+          curl -fsSLo /etc/apt/sources.list.d/marqius.sources https://packages.marqius.com/apt/marqius.sources
+          apt-get update -q && apt-get install -y -q "${{ matrix.install }}"
+          dpkg -l | grep -E 'marqius|wkhtmltopdf'
+          /usr/bin/wkhtmltopdf --version | tee /tmp/version
+          grep -q 'with patched qt' /tmp/version || { echo "::error::no 'with patched qt' in the version line"; exit 1; }
+          if [ -n "$VERSION" ]; then
+            grep -q "marqius-wkhtmltopdf $VERSION)" /tmp/version || { echo "::error::not marqius-wkhtmltopdf $VERSION"; exit 1; }
+          fi
+      - name: A PDF with an HTML header and footer, as a Frappe print format makes one
+        run: |
+          printf '%s\n' '<html><body><h1>Sales Invoice SINV-0001</h1><p>Grand Total: 1,000.00</p></body></html>' > /tmp/invoice.html
+          printf '%s\n' '<!doctype html><html><body><p>Letter head</p></body></html>' > /tmp/header.html
+          printf '%s\n' '<!doctype html><html><body><p>Page footer</p></body></html>' > /tmp/footer.html
+          /usr/bin/wkhtmltopdf --quiet --encoding UTF-8 --page-size A4 --margin-top 30mm --margin-bottom 20mm \
+            --enable-local-file-access --header-html /tmp/header.html --footer-html /tmp/footer.html \
+            /tmp/invoice.html /tmp/invoice.pdf
+          [ "$(head -c 5 /tmp/invoice.pdf)" = "%PDF-" ] || { echo "::error::no PDF"; exit 1; }
+          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | apt install ${{ matrix.install }} | $(head -1 /tmp/version) | PDF $(wc -c < /tmp/invoice.pdf) bytes |" >> "$GITHUB_STEP_SUMMARY"
