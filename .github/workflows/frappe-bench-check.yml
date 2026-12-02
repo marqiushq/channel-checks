@@ -55,4 +55,25 @@ jobs:
             --enable-local-file-access --header-html /tmp/header.html --footer-html /tmp/footer.html \
             /tmp/invoice.html /tmp/invoice.pdf
           [ "$(head -c 5 /tmp/invoice.pdf)" = "%PDF-" ] || { echo "::error::no PDF"; exit 1; }
-          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | apt install ${{ matrix.install }} | $(head -1 /tmp/version) | PDF $(wc -c < /tmp/invoice.pdf) bytes |" >> "$GITHUB_STEP_SUMMARY"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends poppler-utils > /dev/null
+          pdftotext -layout /tmp/invoice.pdf - | tee /tmp/text
+          for words in "Letter head" "Sales Invoice SINV-0001" "Grand Total: 1,000.00" "Page footer"; do
+            grep -q "$words" /tmp/text || { echo "::error::'$words' is not in the PDF"; exit 1; }
+          done
+          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | apt install ${{ matrix.install }} | $(head -1 /tmp/version) | PDF $(wc -c < /tmp/invoice.pdf) bytes, header, body and footer text in it |" >> "$GITHUB_STEP_SUMMARY"
+
+  ubuntu-own:
+    name: "ubuntu:24.04's own wkhtmltopdf (x86-64)"
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 15
+    steps:
+      - name: apt install wkhtmltopdf from Ubuntu's own archive, and its version line
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q && apt-get install -y -q wkhtmltopdf > /dev/null
+          apt-cache policy wkhtmltopdf | head -4
+          wkhtmltopdf --version | tee /tmp/version
+          if grep -q 'with patched qt' /tmp/version; then echo "::error::Ubuntu's own build says it has patched Qt"; exit 1; fi
+          echo "| ubuntu:24.04 | x86-64 | apt install wkhtmltopdf (Ubuntu's own) | $(head -1 /tmp/version) | - |" >> "$GITHUB_STEP_SUMMARY"
